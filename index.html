@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-8TGUAd1GB9ZxfsZc2UxpuHdDNt+V56y+qp1jJ1lECXE='; style-src 'unsafe-inline'; img-src data:; connect-src https://api.github.com/repos/bleuwater/rp2040-hex-updates; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="data:,">
+<title>HNT · WebUSB 연결 시험</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f2f6fa;color:#152c42;font:16px/1.5 system-ui,sans-serif;word-break:keep-all}
+main{max-width:610px;margin:auto;padding:clamp(18px,5vw,40px) 18px}
+header,.row,.result{display:flex;align-items:center;gap:14px}
+header{justify-content:space-between;font-weight:800;letter-spacing:.05em;font-size:14px}
+header span{font-size:12px;color:#16615b;background:#d8efeb;padding:5px 10px;border-radius:8px;letter-spacing:0}
+h1{font-size:clamp(25px,5vw,33px);margin:20px 0 6px;letter-spacing:-.04em}
+p{margin:0 0 17px;color:#475d73}
+section{border-radius:16px;background:white;border:1px solid #dce5ee;padding:0 17px}
+.row{min-height:76px;padding:12px 0}
+.row+.row{border-top:1px solid #e8edf3}
+i{font:700 13px/34px system-ui;color:#455f78;background:#edf3f8;border-radius:50%;text-align:center;width:34px;flex-shrink:0}
+.row div{flex:1;min-width:0}
+small{display:block;color:#576e84;margin-top:2px;overflow-wrap:anywhere}
+b{font-size:14px;color:#536c83;white-space:nowrap}
+[data-state="ok"] b{color:#00715d}
+[data-state="ok"] i{background:#daf5ec;color:#00715d}
+[data-state="error"] b{color:#ae3021}
+[data-state="error"] i{background:#ffe7df;color:#ae3021}
+[data-state="wait"] b{color:#1b5bc9}
+button{width:100%;font:700 18px/1.4 system-ui;border:0;background:#106455;color:#fff;border-radius:12px;padding:15px;margin:15px 0;cursor:pointer}
+button:disabled{background:#526d81;cursor:default}
+#msg{margin:0 0 14px;color:#1a405c;background:#e2ebf5;padding:13px 15px;border-radius:12px;font-size:15px;overflow-wrap:anywhere}
+#msg[data-state="ok"]{background:#d6f3e6;color:#075444}
+#msg[data-state="error"]{background:#ffeae4;color:#982c1b}
+footer{color:#576e84;font-size:13px;padding:0 3px}
+@media(max-width:400px){main{padding:18px 13px}.row{gap:10px}section{padding:0 12px}small{font-size:12px}}
+</style>
+</head>
+<body><main>
+<header>HNT UNI TOOL <span>읽기 전용</span></header>
+<h1>WebUSB 연결 시험</h1>
+<p>Wi-Fi를 켜고 대상 보드를 분리하세요. 다운로더를 연결한 뒤 30초 후에 검사를 시작하세요.</p>
+<section aria-live="polite">
+<div class="row" id="usb"><i>01</i><div>USB 포트<small>다운로더 선택 및 권한 확인</small></div><b>대기</b></div>
+<div class="row" id="unit"><i>02</i><div>본체 응답<small>펌웨어와 활성 슬롯 조회</small></div><b>대기</b></div>
+<div class="row" id="git"><i>03</i><div>GitHub 연결<small>공개 저장소 응답 확인</small></div><b>대기</b></div>
+<div class="row" id="slots"><i>04</i><div>본체 재확인<small>사용 중인 슬롯 번호 조회</small></div><b>대기</b></div>
+</section>
+<button id="go" type="button" disabled>USB 연결하고 검사</button>
+<div id="msg" role="status">Chrome에서 열어 주세요. 검사 중 USB 사용 권한을 요청하면 허용하세요.</div>
+<footer>기기 정보는 화면에만 표시합니다. 파일이나 키를 읽지 않으며 슬롯과 대상 MCU를 변경하지 않습니다. 검사 후 USB 포트를 닫습니다.</footer>
+<noscript>이 검사에는 자바스크립트가 필요합니다.</noscript>
+</main>
+<script>(() => {
+"use strict";
+const el = id => document.getElementById(id);
+const go = el("go");
+const ids = ["usb","unit","git","slots"];
+const defaults = ids.map(id => el(id).querySelector("small").textContent);
+const mark = (id,state,detail) => {
+  const row = el(id);
+  row.dataset.state = state;
+  row.querySelector("b").textContent = {idle:"대기",wait:"확인 중",ok:"정상",error:"실패",skip:"생략"}[state];
+  row.querySelector("small").textContent = detail;
+};
+const message = (msg,state="") => { el("msg").textContent=msg;el("msg").dataset.state=state; };
+const must = (ok,why) => {if(!ok)throw Error(why);};
+const timed = async (operation,ms=4200) => {
+  let timer;
+  try {
+    return await Promise.race([operation,new Promise((_,fail)=>{
+      timer=setTimeout(()=>fail(Error("응답 시간 초과")),ms);
+    })]);
+  }finally{clearTimeout(timer)}
+};
+const explain = e => ({
+  NotFoundError:"기기 선택 취소 또는 장치 없음",
+  SecurityError:"브라우저에서 USB 접근을 차단했습니다.",
+  NotAllowedError:"USB 사용 권한이 필요합니다.",
+  InvalidStateError:"USB 연결 상태가 바뀌었습니다.",
+  NetworkError:"USB 포트를 사용할 수 없습니다. 다른 앱을 닫고 다시 연결하세요.",
+  AbortError:"응답 시간 초과"
+})[e.name] || (e.name==="Error"? e.message : e.name);
+async function github(){
+  const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),8500);
+  mark("git","wait","GitHub에서 공개 저장소 확인 중");
+  try{
+    const r=await fetch("https://api.github.com/repos/bleuwater/rp2040-hex-updates",{
+      cache:"no-store",redirect:"error",credentials:"omit",referrerPolicy:"no-referrer",signal:ctl.signal
+    });
+    must(r.ok,"GitHub HTTP "+r.status);
+    must((await r.json()).full_name==="bleuwater/rp2040-hex-updates","저장소 확인 실패");
+    mark("git","ok","공개 저장소 확인 완료");return true;
+  }catch(e){
+    mark("git","error",e.name==="TypeError"?"인터넷 연결을 확인하세요.":explain(e));return false;
+  }finally{clearTimeout(timer)}
+}
+function findPort(cfg){
+  const ports=[];
+  for(const ctrl of cfg.interfaces){
+    const a=ctrl.alternate;
+    if(a.interfaceClass!==2 || a.interfaceSubclass!==2)continue;
+    const data=cfg.interfaces.find(i=>i.interfaceNumber===ctrl.interfaceNumber+1);
+    if(!data || data.alternate.interfaceClass!==10)continue;
+    const bulk=direction=>data.alternate.endpoints.find(e=>e.direction===direction && e.type==="bulk");
+    const input=bulk("in"),output=bulk("out");
+    if(input&&output)ports.push({c:ctrl.interfaceNumber,d:data.interfaceNumber,input,output});
+  }
+  must(ports.length===1,"USB 시리얼 포트를 하나만 연결하세요.");
+  return ports[0];
+}
+async function ctrlOut(dev,idx,request,value,data=new Uint8Array()){
+  const r=await timed(dev.controlTransferOut({requestType:"class",recipient:"interface",index:idx,request,value},data));
+  must(r.status==="ok" && r.bytesWritten===data.length,"시리얼 설정 실패");
+}
+async function query(dev,port,cmd){
+  must(["HELLO","PANEL?","LIST"].includes(cmd),"조회 명령 오류");
+  const bytes=new TextEncoder().encode(cmd+"\n");
+  const r=await timed(dev.transferOut(port.output.endpointNumber,bytes));
+  must(r.status==="ok" && r.bytesWritten===bytes.length,"USB 요청 전송 실패");
+  let line="";
+  const until=Date.now()+4500;
+  for(let i=0;i<32;i++){
+    const ms=until-Date.now();
+    must(ms>0,"응답 시간 초과");
+    const packet=await timed(dev.transferIn(port.input.endpointNumber,port.input.packetSize),ms);
+    must(packet.status==="ok" && packet.data,"USB 응답 실패");
+    const d=packet.data;
+    for(let j=0;j<d.byteLength;j++){
+      const c=d.getUint8(j);
+      if(c===10)return line.trim();
+      if(c!==13)line+=String.fromCharCode(c);
+      must(line.length<180,"응답 형식 오류");
+    }
+  }
+  throw Error("응답 끝을 찾을 수 없습니다.");
+}
+async function inspect(){
+  go.disabled=true;
+  ids.forEach((id,i)=>mark(id,"idle",defaults[i]));
+  message("검사가 끝날 때까지 Wi-Fi와 USB 연결을 유지하세요.");
+  let dev,port,active,stage="usb",where="기기 선택",dtr=false,online=null;
+  const claimed=[];
+  try{
+    mark("usb","wait","목록에서 Uni_DL-V1을 선택하세요.");
+    dev=await navigator.usb.requestDevice({filters:[{vendorId:0x239a,productId:0xcafe}]});
+    where="포트 열기";await timed(dev.open(),45000);
+    if(!dev.configuration)await timed(dev.selectConfiguration(1));
+    where="시리얼 찾기";port=findPort(dev.configuration);
+    for(const n of [port.c,port.d]){
+      where="인터페이스 "+n+" 연결";
+      await timed(dev.claimInterface(n));claimed.push(n);
+    }
+    where="115200 설정";
+    await ctrlOut(dev,port.c,0x20,0,Uint8Array.of(0,194,1,0,0,0,8));
+    where="DTR 연결";await ctrlOut(dev,port.c,0x22,3);dtr=true;
+    mark("usb","ok","WebUSB · CDC "+port.c+" / "+port.d);
+    stage="unit";where="기기 인식";
+    mark(stage,"wait","다운로더 응답 대기");
+    must(await query(dev,port,"HELLO")==="VSPPICO/1-Uni_DL-V1","다른 기기입니다.");
+    where="버전 확인";
+    const p=/^SW4\/(\d+) OLED=[01] ACTIVE=([0-8]) /.exec(await query(dev,port,"PANEL?"));
+    must(p,"본체 응답 형식 오류");
+    active=+p[2];
+    mark(stage,"ok","펌웨어 4."+p[1]+" · "+(active?active+"번 활성":"활성 슬롯 없음"));
+    online=await github();
+    stage="slots";where="슬롯 조회";
+    mark(stage,"wait","같은 포트로 재확인");
+    const m=/^SLOTS (\d+) ([0-8])$/.exec(await query(dev,port,"LIST"));
+    must(m && +m[1]<=255 && +m[2]===active,"슬롯 상태가 달라졌습니다.");
+    const slots=[1,2,3,4,5,6,7,8].filter(n=>+m[1]&(1<<(n-1)));
+    must(!active||slots.includes(active),"활성 슬롯 정보 오류");
+    mark(stage,"ok",slots.length?"사용 중 · "+slots.join(", ")+"번":"모든 슬롯이 비어 있습니다.");
+    message(online?"USB와 GitHub가 모두 응답했습니다.":"USB 통신 정상 · GitHub 연결을 확인하세요.",online?"ok":"error");
+  }catch(e){
+    mark(stage,"error",where+" · "+explain(e));
+    if(stage==="usb")mark("unit","skip","USB 연결 필요");
+    if(stage!=="slots")mark("slots","skip","본체 응답 필요");
+    message(where+" 단계에서 멈췄습니다. 실패한 줄의 문구를 확인하세요.","error");
+  }finally{
+    if(dev?.opened){
+      if(dtr)try{await timed(ctrlOut(dev,port.c,0x22,0),900)}catch{}
+      for(const n of claimed.reverse())try{await timed(dev.releaseInterface(n),1000)}catch{}
+      try{await timed(dev.close(),1500)}catch{message("USB 케이블을 뺐다가 다시 연결하세요.","error")}
+    }
+    if(online===null)await github();
+    go.disabled=false;go.textContent="다시 검사";
+  }
+}
+if(self!==top || !isSecureContext || !navigator.usb?.requestDevice){
+  mark("usb","error","WebUSB 사용 불가");
+  message("기본 Chrome 앱의 새 탭에서 HTTPS 주소를 직접 여세요.","error");
+}else{
+  go.disabled=false;go.onclick=inspect;
+}
+})();
+</script>
+</body></html>
